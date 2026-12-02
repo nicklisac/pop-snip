@@ -312,6 +312,119 @@ fn convert_to_rgba(raw: &[u8], format: wl_shm::Format) -> Vec<u8> {
     out
 }
 
+/// Undo the `wl_output::Transform` that the compositor applied to the captured buffer,
+/// returning upright `(width, height, rgba)` matching the logical display orientation.
+fn untransform_rgba(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    transform: wl_output::Transform,
+) -> (u32, u32, Vec<u8>) {
+    if matches!(transform, wl_output::Transform::Normal) || width == 0 || height == 0 {
+        return (width, height, rgba);
+    }
+
+    let bw = width as usize;
+    let bh = height as usize;
+    let mut out = vec![0u8; rgba.len()];
+
+    let (dw, dh) = match transform {
+        // Inverse of 90° CCW is 90° CW: (sx, sy) -> (bh - 1 - sy, sx)
+        wl_output::Transform::_90 => {
+            let (dw, dh) = (bh, bw);
+            for sy in 0..bh {
+                let dx = bh - 1 - sy;
+                for sx in 0..bw {
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (sx * dw + dx) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (dw, dh)
+        }
+        // Inverse of 180° is 180°: (sx, sy) -> (bw - 1 - sx, bh - 1 - sy)
+        wl_output::Transform::_180 => {
+            for sy in 0..bh {
+                let dy = bh - 1 - sy;
+                for sx in 0..bw {
+                    let dx = bw - 1 - sx;
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (dy * bw + dx) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (bw, bh)
+        }
+        // Inverse of 270° CCW (= 90° CW) is 90° CCW: (sx, sy) -> (sy, bw - 1 - sx)
+        wl_output::Transform::_270 => {
+            let (dw, dh) = (bh, bw);
+            for sy in 0..bh {
+                let dx = sy;
+                for sx in 0..bw {
+                    let dy = bw - 1 - sx;
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (dy * dw + dx) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (dw, dh)
+        }
+        // Inverse of horizontal flip is horizontal flip: (sx, sy) -> (bw - 1 - sx, sy)
+        wl_output::Transform::Flipped => {
+            for sy in 0..bh {
+                for sx in 0..bw {
+                    let dx = bw - 1 - sx;
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (sy * bw + dx) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (bw, bh)
+        }
+        // Inverse of (FlipH then 90° CCW) is transpose: (sx, sy) -> (sy, sx)
+        wl_output::Transform::Flipped90 => {
+            let (dw, dh) = (bh, bw);
+            for sy in 0..bh {
+                for sx in 0..bw {
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (sx * dw + sy) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (dw, dh)
+        }
+        // Inverse of (FlipH then 180° CCW) is vertical flip: (sx, sy) -> (sx, bh - 1 - sy)
+        wl_output::Transform::Flipped180 => {
+            let row_bytes = bw * 4;
+            for sy in 0..bh {
+                let dy = bh - 1 - sy;
+                let src_off = sy * row_bytes;
+                let dst_off = dy * row_bytes;
+                out[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+            }
+            (bw, bh)
+        }
+        // Inverse of (FlipH then 270° CCW) is anti-transpose: (sx, sy) -> (bh - 1 - sy, bw - 1 - sx)
+        wl_output::Transform::Flipped270 => {
+            let (dw, dh) = (bh, bw);
+            for sy in 0..bh {
+                let dx = bh - 1 - sy;
+                for sx in 0..bw {
+                    let dy = bw - 1 - sx;
+                    let src_off = (sy * bw + sx) * 4;
+                    let dst_off = (dy * dw + dx) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (dw, dh)
+        }
+        _ => return (width, height, rgba),
+    };
+
+    (dw as u32, dh as u32, out)
+}
+
 pub fn capture_all_outputs() -> Result<Vec<CapturedOutput>> {
     let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
     let display = conn.display();
@@ -417,11 +530,13 @@ pub fn capture_all_outputs() -> Result<Vec<CapturedOutput>> {
         let slot = &state.outputs[idx];
         if slot.frame_ready {
             let rgba = convert_to_rgba(&mmap[..], fmt);
+            let (width, height, rgba) =
+                untransform_rgba(rgba, slot.width, slot.height, slot.transform);
             results.push(CapturedOutput {
                 registry_name: slot.registry_name,
                 name: slot.name.clone(),
-                width: slot.width,
-                height: slot.height,
+                width,
+                height,
                 rgba,
             });
         }
@@ -443,4 +558,111 @@ pub fn capture_all_outputs() -> Result<Vec<CapturedOutput>> {
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: build a 3x2 RGBA image where each pixel's R channel is its tag (1..=6):
+    /// ```text
+    /// 1 2 3
+    /// 4 5 6
+    /// ```
+    fn pixels_from_tags(tags: &[u8]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(tags.len() * 4);
+        for &t in tags {
+            rgba.extend_from_slice(&[t, t * 10, t * 20, 255]);
+        }
+        rgba
+    }
+
+    fn tags_from_pixels(rgba: &[u8]) -> Vec<u8> {
+        rgba.chunks_exact(4).map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn untransform_all_wl_output_transforms() {
+        let upright_tags = vec![1, 2, 3, 4, 5, 6];
+
+        // Normal (3x2)
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[1, 2, 3, 4, 5, 6]),
+            3,
+            2,
+            wl_output::Transform::Normal,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // 90° CCW applied by compositor -> buffer is 2x3: [3,6 / 2,5 / 1,4]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[3, 6, 2, 5, 1, 4]),
+            2,
+            3,
+            wl_output::Transform::_90,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // 180° applied by compositor -> buffer is 3x2: [6,5,4 / 3,2,1]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[6, 5, 4, 3, 2, 1]),
+            3,
+            2,
+            wl_output::Transform::_180,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // 270° CCW (90° CW) applied by compositor -> buffer is 2x3: [4,1 / 5,2 / 6,3]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[4, 1, 5, 2, 6, 3]),
+            2,
+            3,
+            wl_output::Transform::_270,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // Flipped (horizontal) -> buffer is 3x2: [3,2,1 / 6,5,4]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[3, 2, 1, 6, 5, 4]),
+            3,
+            2,
+            wl_output::Transform::Flipped,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // Flipped90 (FlipH then 90° CCW) -> buffer is 2x3: [1,4 / 2,5 / 3,6]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[1, 4, 2, 5, 3, 6]),
+            2,
+            3,
+            wl_output::Transform::Flipped90,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // Flipped180 (FlipH then 180° CCW = FlipV) -> buffer is 3x2: [4,5,6 / 1,2,3]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[4, 5, 6, 1, 2, 3]),
+            3,
+            2,
+            wl_output::Transform::Flipped180,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+
+        // Flipped270 (FlipH then 270° CCW) -> buffer is 2x3: [6,3 / 5,2 / 4,1]
+        let (w, h, out) = untransform_rgba(
+            pixels_from_tags(&[6, 3, 5, 2, 4, 1]),
+            2,
+            3,
+            wl_output::Transform::Flipped270,
+        );
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(tags_from_pixels(&out), upright_tags);
+    }
 }

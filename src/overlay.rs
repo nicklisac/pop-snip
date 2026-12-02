@@ -5,8 +5,8 @@ use anyhow::{anyhow, Context, Result};
 use memmap2::MmapMut;
 use wayland_client::{
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
@@ -35,8 +35,13 @@ struct OverlaySurface {
     orig_bgra: Vec<u8>,
     /// Native 1:1 dimmed image (~52% brightness) in BGRA at `(buf_width, buf_height)`.
     dim_bgra: Vec<u8>,
-    /// Shared-memory backing buffer for presenting to Wayland.
-    shm: Option<ShmCanvas>,
+    /// Double-buffered shared-memory canvases so we never mutate a buffer while the compositor
+    /// is still reading it (eliminates flashing/tearing during drag).
+    buffers: Option<[ShmCanvas; 2]>,
+    /// True while waiting for a `wl_surface.frame` callback from the compositor.
+    frame_pending: bool,
+    /// True if pointer/selection state changed while a frame was in flight.
+    dirty: bool,
 }
 
 struct ShmCanvas {
@@ -44,6 +49,7 @@ struct ShmCanvas {
     mmap: MmapMut,
     pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
+    busy: bool,
 }
 
 impl Drop for ShmCanvas {
@@ -77,7 +83,21 @@ struct OverlayState {
 }
 
 impl OverlayState {
-    fn redraw_surface(&mut self, idx: usize) {
+    fn request_redraw(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        let Some(surf) = self.surfaces.get_mut(idx) else {
+            return;
+        };
+        if !surf.configured {
+            return;
+        }
+        if surf.frame_pending {
+            surf.dirty = true;
+            return;
+        }
+        self.redraw_surface(idx, qh);
+    }
+
+    fn redraw_surface(&mut self, idx: usize, qh: &QueueHandle<Self>) {
         let Some(surf) = self.surfaces.get_mut(idx) else {
             return;
         };
@@ -89,7 +109,12 @@ impl OverlayState {
         {
             return;
         }
-        let Some(canvas) = surf.shm.as_mut() else {
+        let Some(buffers) = surf.buffers.as_mut() else {
+            return;
+        };
+        let Some(canvas) = buffers.iter_mut().find(|b| !b.busy) else {
+            // Both buffers are still held by the compositor; redraw as soon as one is released.
+            surf.dirty = true;
             return;
         };
 
@@ -166,13 +191,17 @@ impl OverlayState {
             }
         }
 
+        canvas.busy = true;
+        surf.dirty = false;
+        surf.frame_pending = true;
+        surf.surface.frame(qh, idx);
         surf.surface.attach(Some(&canvas.buffer), 0, 0);
         surf.surface
             .damage_buffer(0, 0, surf.buf_width as i32, surf.buf_height as i32);
         surf.surface.commit();
     }
 
-    fn finish_selection(&mut self) {
+    fn finish_selection(&mut self, qh: &QueueHandle<Self>) {
         let Some(idx) = self.active_surface_idx else {
             self.done = true;
             return;
@@ -202,7 +231,7 @@ impl OverlayState {
         if (lx1 - lx0) < 4.0 || (ly1 - ly0) < 4.0 {
             // Ignore accidental tiny clicks; let the user drag again.
             self.dragging = false;
-            self.redraw_surface(idx);
+            self.request_redraw(idx, qh);
             return;
         }
 
@@ -342,15 +371,51 @@ impl Dispatch<wl_shm_pool::WlShmPool, ()> for OverlayState {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, ()> for OverlayState {
+impl Dispatch<wl_buffer::WlBuffer, (usize, usize)> for OverlayState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Event,
-        _: &(),
+        event: wl_buffer::Event,
+        &(surf_idx, buf_idx): &(usize, usize),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        if let wl_buffer::Event::Release = event {
+            let should_redraw = if let Some(surf) = state.surfaces.get_mut(surf_idx) {
+                if let Some(buffers) = surf.buffers.as_mut() {
+                    buffers[buf_idx].busy = false;
+                }
+                surf.dirty && !surf.frame_pending && !state.done
+            } else {
+                false
+            };
+            if should_redraw {
+                state.redraw_surface(surf_idx, qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, usize> for OverlayState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        &idx: &usize,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            let should_redraw = if let Some(surf) = state.surfaces.get_mut(idx) {
+                surf.frame_pending = false;
+                surf.dirty && !state.done
+            } else {
+                false
+            };
+            if should_redraw {
+                state.redraw_surface(idx, qh);
+            }
+        }
     }
 }
 
@@ -450,8 +515,8 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for OverlayState
                     state.surfaces[idx].viewport = Some(vp);
                 }
 
-                // Allocate native-resolution buffer once (or if dimensions changed).
-                let need_alloc = state.surfaces[idx].shm.is_none()
+                // Allocate double-buffered native-resolution canvases once (or if dimensions changed).
+                let need_alloc = state.surfaces[idx].buffers.is_none()
                     || state.surfaces[idx].buf_width != cap_w
                     || state.surfaces[idx].buf_height != cap_h;
 
@@ -459,7 +524,8 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for OverlayState
                     let (orig, dim) = build_native_bgra(&state.captured[cap_idx]);
                     let stride = (cap_w * 4) as i32;
                     let size = (cap_w * cap_h * 4) as usize;
-                    if let Ok((file, mmap)) = create_shm_file(size) {
+                    let make_canvas = |buf_idx: usize| -> Result<ShmCanvas> {
+                        let (file, mmap) = create_shm_file(size)?;
                         let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
                         let buffer = pool.create_buffer(
                             0,
@@ -468,19 +534,23 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for OverlayState
                             stride,
                             wl_shm::Format::Argb8888,
                             qh,
-                            (),
+                            (idx, buf_idx),
                         );
+                        Ok(ShmCanvas {
+                            _file: file,
+                            mmap,
+                            pool,
+                            buffer,
+                            busy: false,
+                        })
+                    };
+                    if let (Ok(c0), Ok(c1)) = (make_canvas(0), make_canvas(1)) {
                         let surf = &mut state.surfaces[idx];
                         surf.buf_width = cap_w;
                         surf.buf_height = cap_h;
                         surf.orig_bgra = orig;
                         surf.dim_bgra = dim;
-                        surf.shm = Some(ShmCanvas {
-                            _file: file,
-                            mmap,
-                            pool,
-                            buffer,
-                        });
+                        surf.buffers = Some([c0, c1]);
                     }
                 }
 
@@ -488,7 +558,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for OverlayState
                 surf.logical_width = width;
                 surf.logical_height = height;
                 surf.configured = true;
-                state.redraw_surface(idx);
+                state.request_redraw(idx, qh);
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.done = true;
@@ -528,7 +598,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for OverlayState {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             wl_pointer::Event::Enter {
@@ -548,16 +618,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for OverlayState {
                     state.pointer_pos = (surface_x, surface_y);
                     if let Some(p) = prev {
                         if p != idx {
-                            state.redraw_surface(p);
+                            state.request_redraw(p, qh);
                         }
                     }
-                    state.redraw_surface(idx);
+                    state.request_redraw(idx, qh);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
                 if !state.dragging {
                     if let Some(prev) = state.active_surface_idx.take() {
-                        state.redraw_surface(prev);
+                        state.request_redraw(prev, qh);
                     }
                 }
             }
@@ -571,7 +641,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for OverlayState {
                     state.drag_current = (surface_x, surface_y);
                 }
                 if let Some(idx) = state.active_surface_idx {
-                    state.redraw_surface(idx);
+                    state.request_redraw(idx, qh);
                 }
             }
             wl_pointer::Event::Button {
@@ -584,12 +654,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for OverlayState {
                         state.dragging = true;
                         state.drag_start = state.pointer_pos;
                         state.drag_current = state.pointer_pos;
-                        state.redraw_surface(idx);
+                        state.request_redraw(idx, qh);
                     }
                 }
                 (BTN_LEFT, wl_pointer::ButtonState::Released) => {
                     if state.dragging {
-                        state.finish_selection();
+                        state.finish_selection(qh);
                     }
                 }
                 (BTN_RIGHT, wl_pointer::ButtonState::Pressed) => {
@@ -719,7 +789,9 @@ pub fn select_region(
             configured: false,
             orig_bgra: Vec::new(),
             dim_bgra: Vec::new(),
-            shm: None,
+            buffers: None,
+            frame_pending: false,
+            dirty: false,
         });
     }
 
