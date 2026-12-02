@@ -101,7 +101,7 @@ pop-snip --new --delay 3
 ```bash
 cargo build              # debug build
 cargo fmt --all --check  # formatting
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets # informational; lints change with each toolchain release
 cargo test               # unit tests
 ```
 The test marked `#[ignore]` drives the real Wayland capture path, so it only passes inside a
